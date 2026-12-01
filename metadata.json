@@ -1,0 +1,157 @@
+{
+  "features": [
+    "dow",
+    "month",
+    "day_of_month",
+    "is_weekend",
+    "holiday_flg",
+    "prev_day_off",
+    "next_day_off",
+    "avg_temperature",
+    "precipitation",
+    "reserve_visitors",
+    "store_mean",
+    "store_median",
+    "store_dow_mean",
+    "store_dow_median",
+    "store_days_open",
+    "genre_code",
+    "pref_code",
+    "latitude",
+    "longitude"
+  ],
+  "genres": [
+    "Asian",
+    "Bar/Cocktail",
+    "Cafe/Sweets",
+    "Creative cuisine",
+    "Dining bar",
+    "International cuisine",
+    "Italian/French",
+    "Izakaya",
+    "Japanese food",
+    "Karaoke/Party",
+    "Okonomiyaki/Monja/Teppanyaki",
+    "Other",
+    "Western food",
+    "Yakiniku/Korean food"
+  ],
+  "prefectures": [
+    "Fukuoka-ken",
+    "Hiroshima-ken",
+    "Hokkaid\u014d",
+    "Hy\u014dgo-ken",
+    "Miyagi-ken",
+    "Niigata-ken",
+    "Shizuoka-ken",
+    "T\u014dky\u014d-to",
+    "\u014csaka-fu"
+  ],
+  "target_transform": "log1p",
+  "interval": {
+    "q_low": -0.6107494713598258,
+    "q_high": 0.5968675766826523,
+    "coverage_on_test": 0.8013200880058671
+  },
+  "holdout": {
+    "start": "2017-03-12",
+    "end": "2017-04-22"
+  },
+  "data_end": "2017-04-22",
+  "metrics": [
+    {
+      "model": "Same day last week",
+      "MAE": 9.222,
+      "RMSE": 15.409,
+      "WAPE_%": 41.796,
+      "Bias": -0.036,
+      "MAE vs last-week baseline": "+0.0%"
+    },
+    {
+      "model": "Weekday average",
+      "MAE": 7.735,
+      "RMSE": 12.561,
+      "WAPE_%": 35.06,
+      "Bias": -0.961,
+      "MAE vs last-week baseline": "+16.1%"
+    },
+    {
+      "model": "Linear regression",
+      "MAE": 10.712,
+      "RMSE": 58.174,
+      "WAPE_%": 48.55,
+      "Bias": -0.644,
+      "MAE vs last-week baseline": "-16.2%"
+    },
+    {
+      "model": "Random forest",
+      "MAE": 7.476,
+      "RMSE": 12.539,
+      "WAPE_%": 33.884,
+      "Bias": -2.467,
+      "MAE vs last-week baseline": "+18.9%"
+    }
+  ],
+  "error_cost": {
+    "under": 12.0,
+    "over": 5.0,
+    "per_model": {
+      "Same day last week": 78.507,
+      "Weekday average": 69.116,
+      "Linear regression": 93.303,
+      "Random forest": 72.179
+    }
+  },
+  "rf_params": {
+    "n_estimators": 80,
+    "min_samples_leaf": 40,
+    "max_features": 0.5,
+    "max_samples": 0.5,
+    "random_state": 42
+  },
+  "holidays": [
+    "2016-01-01",
+    "2016-01-02",
+    "2016-01-03",
+    "2016-01-11",
+    "2016-02-11",
+    "2016-03-20",
+    "2016-03-21",
+    "2016-04-29",
+    "2016-05-03",
+    "2016-05-04",
+    "2016-05-05",
+    "2016-07-18",
+    "2016-08-11",
+    "2016-08-13",
+    "2016-08-14",
+    "2016-08-15",
+    "2016-09-19",
+    "2016-09-22",
+    "2016-10-10",
+    "2016-11-03",
+    "2016-11-23",
+    "2016-12-23",
+    "2016-12-29",
+    "2016-12-30",
+    "2016-12-31",
+    "2017-01-01",
+    "2017-01-02",
+    "2017-01-03",
+    "2017-01-09",
+    "2017-02-11",
+    "2017-03-20",
+    "2017-04-29",
+    "2017-05-03",
+    "2017-05-04",
+    "2017-05-05"
+  ],
+  "versions": {
+    "python": "3.13.18",
+    "scikit-learn": "1.6.1",
+    "pandas": "2.2.3",
+    "numpy": "2.4.6"
+  },
+  "n_restaurants": 829,
+  "n_rows": 252108
+}
