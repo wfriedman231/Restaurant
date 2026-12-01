@@ -4,7 +4,7 @@ Restaurants that misjudge demand overstaff and over-prep (wasted labor and food)
 (slow service, lost sales). This app forecasts a restaurant's daily guests from the calendar, weather and
 advance reservations, then turns the forecast into a staffing and prep plan that managers can adjust.
 
-**Live app:** _add your Streamlit Cloud URL here_
+**Live app:** (https://restaurant-acppyim8dedkubxjhsxhlr.streamlit.app/)
 
 ## What's in the app
 - **Daily planner:** pick a restaurant and date, change temperature, rain, reservations and holiday status,
