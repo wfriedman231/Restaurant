@@ -23,8 +23,12 @@ from features import (DOW_NAMES, add_calendar_features, attach_store_profiles, c
 
 st.set_page_config(page_title="Restaurant Demand Planner", page_icon="🍽️", layout="wide")
 
-MODEL_DIR = Path(__file__).parent / "model"
-SAMPLE_CSV = Path(__file__).parent / "sample_data" / "sakura_lane_izakaya.csv"
+ROOT = Path(__file__).parent
+# Look in model/ first; fall back to the repo root in case the files were uploaded without their folder.
+MODEL_DIR = ROOT / "model" if (ROOT / "model" / "model.joblib").exists() else ROOT
+SAMPLE_CSV = next((p for p in [ROOT / "sample_data" / "sakura_lane_izakaya.csv",
+                               ROOT / "sakura_lane_izakaya.csv"] if p.exists()),
+                  ROOT / "sample_data" / "sakura_lane_izakaya.csv")
 CUSTOM_ID = "custom_restaurant"
 BLUE, ORANGE, INK, MUTED, BAND = "#257de0", "#f47230", "#191919", "#666666", "#b6d5f8"
 
