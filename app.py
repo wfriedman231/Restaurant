@@ -6,6 +6,7 @@ reservations, then turns the forecast into staffing and prep recommendations.
 The model and lookup tables in ./model are produced by notebooks/train_model.ipynb.
 """
 
+import hashlib
 import json
 import math
 from datetime import date, timedelta
@@ -30,7 +31,7 @@ SAMPLE_CSV = next((p for p in [ROOT / "sample_data" / "sakura_lane_izakaya.csv",
                                ROOT / "sakura_lane_izakaya.csv"] if p.exists()),
                   ROOT / "sample_data" / "sakura_lane_izakaya.csv")
 CUSTOM_ID = "custom_restaurant"
-BLUE, ORANGE, INK, MUTED, BAND = "#257de0", "#f47230", "#191919", "#666666", "#b6d5f8"
+BLUE, ORANGE, INK, MUTED, BAND, FLAG = "#257de0", "#f47230", "#191919", "#666666", "#b6d5f8", "#d03238"
 
 
 # ---------------------------------------------------------------- loading
@@ -80,19 +81,29 @@ def holiday_set(years: tuple) -> set:
 
 def typical_conditions(store_id: str, day: date) -> dict:
     ts = pd.Timestamp(day)
-    wx = MONTH_WX[(MONTH_WX.air_store_id == store_id) & (MONTH_WX.month == ts.month)]
+    own = MONTH_WX[MONTH_WX.air_store_id == store_id]
+    wx = own[own.month == ts.month]
+    if wx.empty and len(own):  # no history for this month: use the nearest month this restaurant has
+        gap = (own.month - ts.month).abs()
+        wx = own.loc[[np.minimum(gap, 12 - gap).idxmin()]]
     sd = STORE_DOW[(STORE_DOW.air_store_id == store_id) & (STORE_DOW.dow == ts.dayofweek)]
     return {
         "temp": float(wx.typical_temp.iloc[0]) if len(wx) else 15.0,
         "precip": float(wx.typical_precip.iloc[0]) if len(wx) else 0.0,
         "reservations": int(round(sd.typical_reservations.iloc[0])) if len(sd) else 0,
         "dow_mean": float(sd.store_dow_mean.iloc[0]) if len(sd) else np.nan,
+        "dow_median": float(sd.store_dow_median.iloc[0]) if len(sd) else np.nan,
         "dow_days_open": int(sd.dow_days_open.iloc[0]) if len(sd) else 0,
     }
 
 
-def forecast(store_id: str, rows: pd.DataFrame) -> pd.DataFrame:
-    """rows: visit_date, avg_temperature, precipitation, reserve_visitors, holiday (bool)."""
+def forecast(store_id: str, rows: pd.DataFrame, no_show_pct: float = 0.0) -> pd.DataFrame:
+    """rows: visit_date, avg_temperature, precipitation, reserve_visitors, holiday (bool).
+
+    Confirmed bookings (less the no-show allowance) are a minimum: the forecast is never
+    below the guests already booked. If the model's number is lower, the forecast and its
+    range are shifted up to the bookings.
+    """
     rows = rows.copy()
     rows["visit_date"] = pd.to_datetime(rows["visit_date"])
     rows["air_store_id"] = store_id
@@ -102,9 +113,15 @@ def forecast(store_id: str, rows: pd.DataFrame) -> pd.DataFrame:
         feats["holiday_flg"] = rows["holiday"].astype(int).values
     feats = attach_store_profiles(feats, STORES, STORE_DOW)
     log_pred = model.predict(to_model_matrix(feats))
-    rows["expected"] = np.expm1(log_pred)
-    rows["low"] = np.expm1(log_pred + Q_LOW)
-    rows["high"] = np.expm1(log_pred + Q_HIGH)
+    pred, low, high = np.expm1(log_pred), np.expm1(log_pred + Q_LOW), np.expm1(log_pred + Q_HIGH)
+    floor = rows["reserve_visitors"].astype(float).values * (1 - no_show_pct / 100)
+    lift = np.clip(floor - pred, 0, None)          # how far the model fell short of bookings
+    rows["model_expected"] = pred
+    rows["booked_floor"] = floor
+    rows["raised"] = lift > 0
+    rows["expected"] = pred + lift
+    rows["low"] = np.maximum(low + lift, floor)
+    rows["high"] = high + lift
     return rows
 
 
@@ -135,6 +152,9 @@ def c_to_f(c: float) -> float:
     return c * 9 / 5 + 32
 
 
+OUTLIER_HIGH, OUTLIER_LOW = 4, 10   # flag days above 4x or below 1/10 of the restaurant's median
+
+
 COLUMN_ALIASES = {
     "date": ["date", "visit_date", "day"],
     "visitors": ["visitors", "guests", "covers", "customers"],
@@ -144,8 +164,12 @@ COLUMN_ALIASES = {
 }
 
 
-def read_restaurant_csv(file) -> pd.DataFrame:
-    """Read a restaurant's own daily history. Needs date + visitors; the rest is optional."""
+def read_restaurant_csv(file):
+    """Read a restaurant's own daily history. Needs date + visitors; the rest is optional.
+
+    Returns (history, notes). Rows that share a date (e.g. one row per shift) are combined:
+    guests and bookings are added up, and the day's weather is counted once.
+    """
     raw = pd.read_csv(file)
     lower = {c.lower().strip(): c for c in raw.columns}
     out = pd.DataFrame()
@@ -157,12 +181,27 @@ def read_restaurant_csv(file) -> pd.DataFrame:
         raise ValueError("The file needs at least a `date` column and a `visitors` column.")
     out["visit_date"] = pd.to_datetime(out.pop("date"), errors="coerce")
     out["visitors"] = pd.to_numeric(out["visitors"], errors="coerce")
+    for c in ["reservations", "avg_temperature", "precipitation"]:
+        if c in out:
+            out[c] = pd.to_numeric(out[c], errors="coerce")
     out = out.dropna(subset=["visit_date", "visitors"])
-    out = out[out.visitors > 0].groupby("visit_date", as_index=False).sum(numeric_only=True)
+    out = out[out.visitors > 0]
+    dup_dates = int(out.visit_date.duplicated(keep=False).groupby(out.visit_date).any().sum())
+    agg = {"visitors": "sum"}
+    agg.update({c: "sum" for c in ["reservations"] if c in out})
+    agg.update({c: "mean" for c in ["avg_temperature", "precipitation"] if c in out})
+    out = out.groupby("visit_date", as_index=False).agg(agg)
     if len(out) < 28:
         raise ValueError(f"Only {len(out)} usable days found. Upload at least 4 weeks of history.")
-    out["reserve_visitors"] = out["reservations"] if "reservations" in out else 0
-    return out.drop(columns=["reservations"], errors="ignore").sort_values("visit_date")
+    has_res = "reservations" in out
+    out["reserve_visitors"] = out["reservations"].fillna(0) if has_res else 0
+    out = out.drop(columns=["reservations"], errors="ignore").sort_values("visit_date")
+    # Days far outside the restaurant's normal range: possible typos or one-off events.
+    med = out.visitors.median()
+    out["flagged"] = (out.visitors > OUTLIER_HIGH * med) | (out.visitors < med / OUTLIER_LOW)
+    notes = {"duplicate_dates": dup_dates, "has_reservations": has_res,
+             "has_weather": {"avg_temperature", "precipitation"} <= set(out.columns), "median": med}
+    return out, notes
 
 
 def build_custom_tables(hist: pd.DataFrame, name: str, genre: str, pref: str):
@@ -221,7 +260,7 @@ def backtest_custom(hist: pd.DataFrame, weeks: int = 6) -> dict:
 with st.sidebar:
     st.header("Restaurant")
     source = st.radio("Data source", ["Dataset restaurants", "My restaurant (CSV)"], horizontal=True)
-    CUSTOM_HIST = None
+    CUSTOM_HIST, FLAGGED, EXCLUDED = None, pd.DataFrame(), False
     if source == "Dataset restaurants":
         prefs = ["All areas"] + sorted(STORES.prefecture.unique())
         pref = st.selectbox("Area", prefs)
@@ -232,12 +271,15 @@ with st.sidebar:
         pool = pool.sort_values("label")
         store_id = st.selectbox("Restaurant", pool.air_store_id,
                                 format_func=lambda s: STORES.set_index("air_store_id").at[s, "label"])
+        DATA_SIG = "dataset"
     else:
         upload = st.file_uploader("Daily history (CSV)", type="csv",
                                   help="Columns: date, visitors, and optionally reservations, "
                                        "avg_temperature (°C), precipitation (mm).")
         if upload is None:
             st.caption("No file uploaded, so the sample restaurant *Sakura Lane Izakaya* is shown.")
+        # Fingerprint of the data, so every input resets when a different file is loaded.
+        DATA_SIG = hashlib.md5(upload.getvalue()).hexdigest()[:10] if upload is not None else "sample"
         default_name = Path(upload.name).stem.replace("_", " ").title() if upload else "Sakura Lane Izakaya"
         name = st.text_input("Restaurant name", default_name)
         genre = st.selectbox("Closest cuisine", META["genres"],
@@ -245,11 +287,24 @@ with st.sidebar:
         tokyo = [i for i, p in enumerate(META["prefectures"]) if p.startswith("T")]
         pref = st.selectbox("Area", META["prefectures"], index=tokyo[0] if tokyo else 0)
         try:
-            CUSTOM_HIST = read_restaurant_csv(upload if upload is not None else SAMPLE_CSV)
+            CUSTOM_HIST, NOTES = read_restaurant_csv(upload if upload is not None else SAMPLE_CSV)
         except Exception as exc:
             st.error(f"Couldn't read that file: {exc}")
             st.stop()
-        c_tbl, c_dow, c_wx, c_recent = build_custom_tables(CUSTOM_HIST, name, genre, pref)
+        if NOTES["duplicate_dates"]:
+            st.info(f"{NOTES['duplicate_dates']} date(s) appeared on more than one row. They were combined: "
+                    "guests and bookings added together, and the day's weather counted once.")
+        if not NOTES["has_reservations"]:
+            st.info("No reservations column, so bookings start at 0. Enter them in the planner if you have them.")
+        FLAGGED = CUSTOM_HIST[CUSTOM_HIST.flagged]
+        if len(FLAGGED):
+            lines = "\n".join(f"- {r.visit_date:%b %d, %Y}: {r.visitors:,.0f} guests" for r in FLAGGED.head(8).itertuples())
+            st.warning(f"**{len(FLAGGED)} day(s) look unusual** compared with a typical "
+                       f"{NOTES['median']:.0f} guests. Check whether each was a real event or a typo:\n{lines}")
+            EXCLUDED = st.checkbox("Leave these days out of the forecast", value=True, key=f"excl_{DATA_SIG}")
+            if EXCLUDED:
+                CUSTOM_HIST = CUSTOM_HIST[~CUSTOM_HIST.flagged]
+        c_tbl, c_dow, c_wx, c_recent = build_custom_tables(CUSTOM_HIST.drop(columns="flagged"), name, genre, pref)
         STORES = pd.concat([STORES, c_tbl], ignore_index=True)
         STORE_DOW = pd.concat([STORE_DOW, c_dow], ignore_index=True)
         MONTH_WX = pd.concat([MONTH_WX, c_wx], ignore_index=True)
@@ -269,6 +324,9 @@ with st.sidebar:
         "avg_check": st.number_input("Average spend per guest ($)", 5.0, 200.0, 28.0, 1.0),
         "food_cost": st.number_input("Food cost per guest ($)", 1.0, 80.0, 8.5, 0.5),
         "buffer": st.slider("Extra prep buffer (%)", 0, 40, 10),
+        "no_show": st.slider("Expected no-shows (%)", 0, 50, 0,
+                             help="Share of booked guests you expect not to arrive. The forecast never "
+                                  "goes below booked guests minus this allowance."),
     }
 
 store = STORES.set_index("air_store_id").loc[store_id]
@@ -276,7 +334,7 @@ store = STORES.set_index("air_store_id").loc[store_id]
 # ---------------------------------------------------------------- header
 st.title("🍽️ Restaurant Demand Planner")
 st.markdown(f"**{store.air_genre_name}** · {store.air_area_name}  \n"
-            f"Usually serves about **{store.store_mean:.0f} guests a day** "
+            f"On a typical day serves about **{store.store_median:.0f} guests** (median) "
             f"(based on {int(store.store_days_open)} days of history).")
 
 tab_day, tab_week, tab_hist, tab_model, tab_about = st.tabs(
@@ -289,7 +347,7 @@ with tab_day:
         st.subheader("Inputs")
         day = st.date_input("Date", date.today() + timedelta(days=1))
         typ = typical_conditions(store_id, day)
-        key = f"{store_id}_{day}"
+        key = f"{store_id}_{DATA_SIG}_{day}"
         auto_holiday = pd.Timestamp(day) in holiday_set((day.year,))
         is_holiday = st.checkbox("Public holiday", value=auto_holiday, key=f"hol_{key}",
                                  help="Filled in from the Japanese holiday calendar. Tick it to test a holiday.")
@@ -304,7 +362,7 @@ with tab_day:
 
     row = pd.DataFrame([{"visit_date": day, "avg_temperature": temp, "precipitation": precip,
                          "reserve_visitors": reservations, "holiday": is_holiday}])
-    f = forecast(store_id, row).iloc[0]
+    f = forecast(store_id, row, assumptions["no_show"]).iloc[0]
     plan = staffing_plan(f.expected, f.high, assumptions)
 
     with c2:
@@ -312,13 +370,23 @@ with tab_day:
         if typ["dow_days_open"] < 5:
             st.warning(f"This restaurant rarely opens on {DOW_NAMES[day.weekday()]}s "
                        f"({typ['dow_days_open']} days in the data), so treat this forecast with caution.")
-        m1, m2, m3 = st.columns(3)
+        m1, m2, m3, m4 = st.columns(4)
         delta = None
-        if not np.isnan(typ["dow_mean"]):
-            delta = f"{(f.expected / typ['dow_mean'] - 1):+.0%} vs a typical {DOW_NAMES[day.weekday()]}"
+        if not np.isnan(typ["dow_median"]) and typ["dow_median"] > 0:
+            delta = f"{(f.expected / typ['dow_median'] - 1):+.0%} vs typical {DOW_NAMES[day.weekday()][:3]}"
         m1.metric("Expected guests", f"{f.expected:.0f}", delta, delta_color="off")
         m2.metric("Likely range (80%)", f"{f.low:.0f} – {f.high:.0f}")
-        m3.metric("Expected revenue", f"${plan['revenue']:,.0f}")
+        m3.metric("Already booked", f"{reservations}",
+                  f"{assumptions['no_show']}% no-shows assumed" if assumptions["no_show"] else None,
+                  delta_color="off")
+        m4.metric("Expected revenue", f"${plan['revenue']:,.0f}")
+        if f.raised:
+            st.info(f"**Raised to match bookings.** The model alone predicted {f.model_expected:.0f} guests, "
+                    f"fewer than the {f.booked_floor:.0f} expected from {reservations} bookings"
+                    + (f" (after {assumptions['no_show']}% no-shows)" if assumptions["no_show"] else "")
+                    + ". The forecast and its range were shifted up so the plan covers everyone booked. "
+                      "This restaurant rarely had this many advance bookings in its history, so walk-ins "
+                      "on top of them are a rough estimate.")
 
         st.markdown(f"##### Recommended plan · for **{plan['plan_for']:.0f} guests**")
         p1, p2, p3, p4 = st.columns(4)
@@ -331,10 +399,10 @@ with tab_day:
                    "Change the ratios in the sidebar to match your restaurant.")
 
         # What-if: how does rain change the forecast, everything else held fixed?
-        grid = pd.DataFrame({"precipitation": np.arange(0, 51, 2.5)})
+        grid = pd.DataFrame({"precipitation": np.arange(0, 100.1, 2.5)})  # the slider's full range
         grid = grid.assign(visit_date=day, avg_temperature=temp,
                            reserve_visitors=reservations, holiday=is_holiday)
-        g = forecast(store_id, grid)
+        g = forecast(store_id, grid, assumptions["no_show"])
         base = alt.Chart(g).encode(x=alt.X("precipitation:Q", title="Rain (mm)"))
         band = base.mark_area(color=BAND, opacity=0.6).encode(
             y=alt.Y("low:Q", title="Guests"), y2="high:Q")
@@ -366,7 +434,7 @@ with tab_week:
                 "with the latest weather forecast or bookings.")
     edited = st.data_editor(
         pd.DataFrame(defaults), hide_index=True, width="stretch",
-        key=f"week_{store_id}_{start}",
+        key=f"week_{store_id}_{DATA_SIG}_{start}",
         disabled=["Date", "Day"],
         column_config={
             "Date": st.column_config.DateColumn(format="ddd MMM D"),
@@ -378,7 +446,7 @@ with tab_week:
     wk = forecast(store_id, pd.DataFrame({
         "visit_date": edited["Date"], "avg_temperature": edited["Temp °C"],
         "precipitation": edited["Rain mm"], "reserve_visitors": edited["Reservations"],
-        "holiday": edited["Holiday"]}))
+        "holiday": edited["Holiday"]}), assumptions["no_show"])
     plans = pd.DataFrame([staffing_plan(r.expected, r.high, assumptions) for r in wk.itertuples()])
     wk = pd.concat([wk.reset_index(drop=True), plans], axis=1)
     wk["Day"] = wk.visit_date.dt.strftime("%a %b %d")
@@ -404,13 +472,20 @@ with tab_week:
     st.altair_chart((bars + whiskers).properties(height=300), width="stretch")
     st.caption("Bars show expected guests; the black lines show the 80% likely range.")
 
-    show = wk[["Day", "expected", "low", "high", "servers", "cooks", "prep", "labor_cost", "food_cost"]].rename(
+    wk["Booked"] = edited["Reservations"].values
+    wk["Note"] = np.where(wk["raised"], "Raised to bookings", "")
+    if wk["raised"].any():
+        st.info("Some days were **raised to match bookings**: the model predicted fewer guests than were "
+                "already booked, so those days plan for at least the booked guests.")
+    show = wk[["Day", "Booked", "expected", "low", "high", "servers", "cooks", "prep", "labor_cost", "food_cost",
+               "Note"]].rename(
         columns={"expected": "Expected", "low": "Low", "high": "High", "servers": "Servers",
                  "cooks": "Kitchen", "prep": "Prep portions", "labor_cost": "Labor $", "food_cost": "Food $"})
     st.dataframe(show.round(0), hide_index=True, width="stretch",
                  column_config={"Labor $": st.column_config.NumberColumn(format="$%d"),
                                 "Food $": st.column_config.NumberColumn(format="$%d")})
     st.download_button("Download this week's plan (CSV)", show.round(1).to_csv(index=False),
+                       key=f"dl_{store_id}_{DATA_SIG}_{start}",
                        file_name=f"plan_{start}.csv", mime="text/csv")
 
 # ---------------------------------------------------------------- history
@@ -434,16 +509,34 @@ with tab_hist:
                             legend=alt.Legend(orient="top")),
             tooltip=[alt.Tooltip("visit_date:T", title="Date"), alt.Tooltip("series:N", title=""),
                      alt.Tooltip("guests:Q", title="Guests")])
-        st.altair_chart(chart.properties(height=320).interactive(bind_y=False), width="stretch")
+        layers = chart
+        # Circle unusual days the manager chose to keep; excluded days are left off the chart entirely.
+        flag_recent = FLAGGED[FLAGGED.visit_date >= h.visit_date.min()] if len(FLAGGED) and not EXCLUDED else FLAGGED.iloc[0:0]
+        if len(flag_recent):
+            flags = alt.Chart(flag_recent.assign(label="⚠ Check this day")).mark_point(
+                shape="circle", size=180, filled=False, strokeWidth=2.5, color=FLAG).encode(
+                x="visit_date:T", y="visitors:Q",
+                tooltip=[alt.Tooltip("visit_date:T", title="Date"), alt.Tooltip("visitors:Q", title="Guests"),
+                         alt.Tooltip("label:N", title="")])
+            flag_text = flags.mark_text(dy=-16, color=FLAG, fontWeight="bold").encode(text="label:N")
+            layers = chart + flags + flag_text
+        st.altair_chart(layers.properties(height=320).interactive(bind_y=False), width="stretch")
+        if len(flag_recent):
+            st.caption("Circled days are far outside this restaurant's normal range and are included in the "
+                       "forecast. Tick the box in the sidebar to leave them out.")
+        elif EXCLUDED and len(FLAGGED):
+            st.caption("Left out of the forecast and this chart: "
+                       + ", ".join(f"{r.visit_date:%b %d} ({r.visitors:,.0f} guests)" for r in FLAGGED.itertuples())
+                       + ". Untick the box in the sidebar to include them.")
 
         by_dow = STORE_DOW[STORE_DOW.air_store_id == store_id].sort_values("dow").copy()
         by_dow["Day"] = by_dow.dow.map(lambda d: DOW_NAMES[d][:3])
         dchart = alt.Chart(by_dow).mark_bar(color=BLUE, cornerRadiusTopLeft=4, cornerRadiusTopRight=4, size=28).encode(
             x=alt.X("Day:N", sort=[d[:3] for d in DOW_NAMES], title=None, axis=alt.Axis(labelAngle=0)),
-            y=alt.Y("store_dow_mean:Q", title="Average guests"),
-            tooltip=[alt.Tooltip("Day:N"), alt.Tooltip("store_dow_mean:Q", title="Average guests", format=".0f"),
+            y=alt.Y("store_dow_median:Q", title="Typical guests (median)"),
+            tooltip=[alt.Tooltip("Day:N"), alt.Tooltip("store_dow_median:Q", title="Typical guests", format=".0f"),
                      alt.Tooltip("dow_days_open:Q", title="Days in data")])
-        st.markdown("##### Average guests by weekday")
+        st.markdown("##### Typical guests by weekday")
         st.altair_chart(dchart.properties(height=240), width="stretch")
 
         if CUSTOM_HIST is not None:
